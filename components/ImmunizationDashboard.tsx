@@ -59,11 +59,9 @@ export const ImmunizationDashboard: React.FC = () => {
           </div>
       </div>
 
-      {activeTab === 'entry' && (
-          <div className="space-y-6 animate-fade-in">
-              <MonthlyEntryForm allowInstitutionSelection={true} />
-          </div>
-      )}
+      <div className={activeTab === 'entry' ? 'space-y-6 animate-fade-in' : 'hidden'}>
+          <MonthlyEntryForm allowInstitutionSelection={true} />
+      </div>
 
       {activeTab === 'reports' && (
           <div className="space-y-8 animate-fade-in">

@@ -256,12 +256,7 @@
         });
       }
       
-      // Force reload once if from cache (optional, but helps with aggressive browsers)
-      window.addEventListener('pageshow', function (event) {
-          if (event.persisted) {
-              window.location.reload();
-          }
-      });
+      // Preserve open form state when returning from browser cache/app switching
     </script>
 </head>
 <body class="bg-green-50 text-gray-900 transition-colors duration-300">

@@ -30,13 +30,14 @@ export const InstitutionDashboard: React.FC<InstitutionDashboardProps> = ({ inst
           </div>
       </div>
 
-      <div className="animate-fade-in">
-        {activeTab === 'entry' ? (
-            <MonthlyEntryForm institutionId={institutionId} />
-        ) : (
-            <ReportsTable />
-        )}
+      <div className={activeTab === 'entry' ? 'animate-fade-in' : 'hidden'}>
+        <MonthlyEntryForm institutionId={institutionId} />
       </div>
+      {activeTab === 'reports' && (
+        <div className="animate-fade-in">
+          <ReportsTable />
+        </div>
+      )}
     </div>
   );
 };

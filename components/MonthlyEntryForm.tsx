@@ -200,6 +200,7 @@ export const childImmunizationDataDefinitionNov2026 = [
     { type: 'merged_gt1_only' as const, label: 'Hepatitis A 2nd dose', key: 'hepatitis_a2nd_dose' },
     { type: 'merged_gt1_only' as const, label: 'Seasonal Influenza -2yr', key: 'seasonal_influenza_2yr' },
     { type: 'merged_gt1_only' as const, label: 'Seasonal Influenza -3yr', key: 'seasonal_influenza_3yr' },
+    { type: 'merged_gt1_only' as const, label: 'Seasonal Influenza -4yr', key: 'seasonal_influenza_4yr' },
     { type: 'merged_gt1_only' as const, label: 'Varicella-2', key: 'varicella_2' },
     { type: 'normal' as const, label: 'HIB-1st dose', key: 'hib_1_dose' },
     { type: 'normal' as const, label: 'HIB-2nd dose', key: 'hib_2_dose' },
@@ -460,6 +461,50 @@ const SimpleRichTextEditor: React.FC<{
     );
 };
 
+const DRAFT_STORAGE_PREFIX = 'epi_entry_draft_v1_';
+
+interface LocalFormDraft {
+    formData: Record<string, string | number>;
+    manuallyEditedFields: string[];
+    savedAt: number;
+}
+
+const saveLocalDraft = (
+    key: string,
+    formData: Record<string, string | number>,
+    manuallyEditedFields: Set<string>,
+    savedAt?: number
+) => {
+    try {
+        const payload: LocalFormDraft = {
+            formData,
+            manuallyEditedFields: Array.from(manuallyEditedFields),
+            savedAt: savedAt || Date.now(),
+        };
+        localStorage.setItem(key, JSON.stringify(payload));
+    } catch (e) {
+        console.warn('Unable to save local draft:', e);
+    }
+};
+
+const loadLocalDraft = (key: string): LocalFormDraft | null => {
+    try {
+        const raw = localStorage.getItem(key);
+        if (!raw) return null;
+        return JSON.parse(raw) as LocalFormDraft;
+    } catch (e) {
+        return null;
+    }
+};
+
+const clearLocalDraft = (key: string) => {
+    try {
+        localStorage.removeItem(key);
+    } catch (e) {
+        // ignore
+    }
+};
+
 interface MonthlyEntryFormProps {
   institutionId?: number; 
   allowInstitutionSelection?: boolean; 
@@ -529,6 +574,29 @@ export const MonthlyEntryForm: React.FC<MonthlyEntryFormProps> = ({ institutionI
     const [manuallyEditedFields, setManuallyEditedFields] = useState<Set<string>>(new Set());
     const [isFormLoaded, setIsFormLoaded] = useState(false);
     const [lastChangedField, setLastChangedField] = useState<string | null>(null);
+    const [isDirty, setIsDirty] = useState(false);
+    const [draftRestoredNotice, setDraftRestoredNotice] = useState(false);
+    const [remoteConflictReport, setRemoteConflictReport] = useState<MonthlyReport | null>(null);
+
+    const isDirtyRef = useRef(false);
+    const isRestoredDraftRef = useRef(false);
+    const lastEditTimestampRef = useRef<number>(0);
+    const loadedReportUpdatedAtRef = useRef<number>(0);
+    const dirtyVersionRef = useRef(0);
+    const loadedContextKeyRef = useRef<string | null>(null);
+    const loadedReportSigRef = useRef<string | null>(null);
+    const lastSelfSaveSigRef = useRef<string | null>(null);
+    const localReportIdRef = useRef<number | null>(null);
+    const formDataRef = useRef(formData);
+    const manuallyEditedFieldsRef = useRef(manuallyEditedFields);
+
+    useEffect(() => {
+        formDataRef.current = formData;
+    }, [formData]);
+
+    useEffect(() => {
+        manuallyEditedFieldsRef.current = manuallyEditedFields;
+    }, [manuallyEditedFields]);
     
     const [shouldFocusFirstOfPage2, setShouldFocusFirstOfPage2] = useState(false);
 
@@ -536,13 +604,22 @@ export const MonthlyEntryForm: React.FC<MonthlyEntryFormProps> = ({ institutionI
         isOpen: boolean;
         title: string;
         message: string;
+        confirmLabel?: string;
+        confirmVariant?: 'danger' | 'warning';
         onConfirm: () => void;
     }>({ isOpen: false, title: '', message: '', onConfirm: () => {} });
 
     const currentReport = useMemo(() => {
         if (!activeInstitutionId) return undefined;
-        return reports.find(r => r.institutionId === activeInstitutionId && r.year === selectedYear && r.month === selectedMonth);
+        const matching = reports.filter(r => r.institutionId === activeInstitutionId && r.year === selectedYear && r.month === selectedMonth);
+        if (matching.length === 0) return undefined;
+        return matching.reduce((latest, curr) => ((curr.updatedAt || 0) >= (latest.updatedAt || 0) ? curr : latest), matching[0]);
     }, [reports, activeInstitutionId, selectedYear, selectedMonth]);
+
+    const formContextKey = activeInstitutionId ? `${activeInstitutionId}_${selectedYear}_${selectedMonth}` : 'none';
+    const draftStorageKey = activeInstitutionId ? `${DRAFT_STORAGE_PREFIX}${formContextKey}` : null;
+    const currentReportSig = currentReport ? `${currentReport.id}_${currentReport.updatedAt || 0}` : 'empty';
+    const activeInstitutionName = activeInstitution?.name || '';
 
     const targetMonth = useMemo(() => {
         const reportingDate = new Date(selectedYear, selectedMonth - 1, 1);
@@ -554,25 +631,103 @@ export const MonthlyEntryForm: React.FC<MonthlyEntryFormProps> = ({ institutionI
         return hasUserTypedNumber && !formData.recorder_name;
     }, [hasUserTypedNumber, formData.recorder_name]);
 
+    const hasAnyUnsavedChanges = isDirty || isNavigationBlocked;
+
     useEffect(() => {
-        setHasUnsavedChanges(isNavigationBlocked);
+        setHasUnsavedChanges(hasAnyUnsavedChanges);
+
+        const persistDraftIfDirty = () => {
+            if (isDirtyRef.current && draftStorageKey && Object.keys(formDataRef.current).length > 2) {
+                // Keep the original last-edit timestamp so background pagehide never makes an old draft look newer than another device's save
+                saveLocalDraft(draftStorageKey, formDataRef.current, manuallyEditedFieldsRef.current, lastEditTimestampRef.current || Date.now());
+            }
+        };
+
         const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-            if (isNavigationBlocked) {
-                const message = 'You have unsaved data. Please enter "Name of Recorder" to save before exiting.';
+            persistDraftIfDirty();
+            if (hasAnyUnsavedChanges) {
+                const message = 'You have unsaved data. Please save before exiting.';
                 e.preventDefault();
                 e.returnValue = message;
                 return message;
             }
         };
+
+        const handleVisibilityChange = () => {
+            if (document.visibilityState === 'hidden') {
+                persistDraftIfDirty();
+            }
+        };
+
         window.addEventListener('beforeunload', handleBeforeUnload);
-        return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-    }, [isNavigationBlocked, setHasUnsavedChanges]);
+        window.addEventListener('pagehide', persistDraftIfDirty);
+        document.addEventListener('visibilitychange', handleVisibilityChange);
+
+        return () => {
+            window.removeEventListener('beforeunload', handleBeforeUnload);
+            window.removeEventListener('pagehide', persistDraftIfDirty);
+            document.removeEventListener('visibilitychange', handleVisibilityChange);
+        };
+    }, [hasAnyUnsavedChanges, setHasUnsavedChanges, draftStorageKey]);
 
     useEffect(() => {
+        return () => {
+            setHasUnsavedChanges(false);
+        };
+    }, [setHasUnsavedChanges]);
+
+    // Debounced local draft backup while user is typing (protects even before Name of Recorder is filled)
+    useEffect(() => {
+        if (!isFormLoaded || !isDirty || !draftStorageKey) return;
+        const timer = setTimeout(() => {
+            saveLocalDraft(draftStorageKey, formData, manuallyEditedFields, lastEditTimestampRef.current || Date.now());
+        }, 350);
+        return () => clearTimeout(timer);
+    }, [isFormLoaded, isDirty, draftStorageKey, formData, manuallyEditedFields]);
+
+    useEffect(() => {
+        const isContextChanged = loadedContextKeyRef.current !== formContextKey;
+
+        if (!isContextChanged) {
+            // Ignore background updates from other institutions where this report did not change
+            if (loadedReportSigRef.current === currentReportSig) return;
+            // Ignore our own save echoing back from Firebase
+            if (lastSelfSaveSigRef.current && currentReportSig === lastSelfSaveSigRef.current) {
+                loadedReportSigRef.current = currentReportSig;
+                loadedReportUpdatedAtRef.current = currentReport?.updatedAt || loadedReportUpdatedAtRef.current;
+                return;
+            }
+
+            if (isDirtyRef.current) {
+                const remoteUpdatedAt = currentReport?.updatedAt || 0;
+                // Case 1: An older untouched local draft was restored before Firebase finished syncing -> auto-replace with strictly newer official save
+                if (isRestoredDraftRef.current && currentReport && remoteUpdatedAt > lastEditTimestampRef.current) {
+                    if (draftStorageKey) clearLocalDraft(draftStorageKey);
+                    // Fall through to load the newer official report seamlessly
+                } else {
+                    // Case 2: User is actively editing on this device while another device saved a newer version -> pause auto-save & alert without wiping screen
+                    if (currentReport && remoteUpdatedAt > loadedReportUpdatedAtRef.current) {
+                        setRemoteConflictReport(currentReport);
+                    }
+                    return;
+                }
+            }
+        }
+
         setIsFormLoaded(false);
-        setLastChangedField(null); 
+        setLastChangedField(null);
+        setDraftRestoredNotice(false);
+        setRemoteConflictReport(null);
 
         if (!activeInstitutionId) {
+            loadedContextKeyRef.current = formContextKey;
+            loadedReportSigRef.current = 'empty';
+            loadedReportUpdatedAtRef.current = 0;
+            localReportIdRef.current = null;
+            isDirtyRef.current = false;
+            isRestoredDraftRef.current = false;
+            lastEditTimestampRef.current = 0;
+            setIsDirty(false);
             setFormData({});
             setManuallyEditedFields(new Set());
             setHasUserTypedNumber(false);
@@ -583,29 +738,62 @@ export const MonthlyEntryForm: React.FC<MonthlyEntryFormProps> = ({ institutionI
         if (justDeletedId && currentReport && currentReport.id === justDeletedId) return;
         if (justDeletedId && (!currentReport || currentReport.id !== justDeletedId)) setJustDeletedId(null);
 
-        if (currentReport) {
+        loadedContextKeyRef.current = formContextKey;
+        loadedReportSigRef.current = currentReportSig;
+        loadedReportUpdatedAtRef.current = currentReport?.updatedAt || 0;
+        localReportIdRef.current = currentReport ? currentReport.id : null;
+
+        const draft = draftStorageKey ? loadLocalDraft(draftStorageKey) : null;
+        const reportUpdatedAt = currentReport?.updatedAt || 0;
+
+        if (draft && draft.savedAt > reportUpdatedAt && draft.formData && Object.keys(draft.formData).length > 3) {
+            setFormData({
+                ...draft.formData,
+                institution_name: activeInstitutionName || (draft.formData.institution_name as string) || '',
+                target_month: (draft.formData.target_month as string) || targetMonth,
+            });
+            setManuallyEditedFields(new Set(draft.manuallyEditedFields || []));
+            setHasUserTypedNumber(true);
+            isDirtyRef.current = true;
+            isRestoredDraftRef.current = true;
+            lastEditTimestampRef.current = draft.savedAt;
+            setIsDirty(true);
+            setSaveStatus('idle');
+            setDraftRestoredNotice(true);
+        } else if (currentReport) {
+            if (draftStorageKey) clearLocalDraft(draftStorageKey);
             setFormData({
                 ...currentReport,
-                institution_name: activeInstitution?.name || '',
+                institution_name: activeInstitutionName,
                 target_month: currentReport.targetMonth || targetMonth,
                 recorder_name: currentReport.entryPerson,
             });
             const manualFields = new Set((currentReport.manuallyEditedFields as string[]) || []);
             setManuallyEditedFields(manualFields);
             setHasUserTypedNumber(Object.keys(currentReport).length > 10);
+            isDirtyRef.current = false;
+            isRestoredDraftRef.current = false;
+            lastEditTimestampRef.current = 0;
+            setIsDirty(false);
+            setSaveStatus('saved');
         } else {
             setHasUserTypedNumber(false);
             setManuallyEditedFields(new Set()); 
             setFormData({
-                institution_name: activeInstitution?.name || '',
+                institution_name: activeInstitutionName,
                 target_month: targetMonth,
                 recorder_name: '',
             });
+            isDirtyRef.current = false;
+            isRestoredDraftRef.current = false;
+            lastEditTimestampRef.current = 0;
+            setIsDirty(false);
+            setSaveStatus('idle');
         }
         
         const timer = setTimeout(() => setIsFormLoaded(true), 0);
         return () => clearTimeout(timer);
-    }, [currentReport, activeInstitution, targetMonth, activeInstitutionId, justDeletedId]);
+    }, [formContextKey, currentReportSig, currentReport, activeInstitutionName, targetMonth, activeInstitutionId, justDeletedId, draftStorageKey]);
 
     const getAllFocusableInputs = useCallback((): Array<HasDataset> => {
         if (!formRef.current) return [];
@@ -819,6 +1007,15 @@ export const MonthlyEntryForm: React.FC<MonthlyEntryFormProps> = ({ institutionI
         }
     }, [isFormLoaded, lastChangedField, formData, activeInfluenzaCriteria, activeUsedVialsVaccines]);
 
+    const markFormDirty = useCallback(() => {
+        dirtyVersionRef.current += 1;
+        isDirtyRef.current = true;
+        isRestoredDraftRef.current = false;
+        lastEditTimestampRef.current = Date.now();
+        setIsDirty(true);
+        setSaveStatus('idle');
+    }, []);
+
     const handleInputChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => {
         const { name, value, type } = e.target;
         
@@ -836,26 +1033,149 @@ export const MonthlyEntryForm: React.FC<MonthlyEntryFormProps> = ({ institutionI
         
         const finalValue = (type === 'number' && !name.startsWith('p4_temp_')) ? normalizeValueForComparison(value) : value;
         setFormData(prev => ({ ...prev, [name]: finalValue }));
-        setSaveStatus('idle');
+        markFormDirty();
     };
 
+    const performSave = useCallback(() => {
+        if (!activeInstitutionId) return false;
+        const currentData = formDataRef.current;
+        const recorderName = String(currentData.recorder_name || '').trim();
+        if (!recorderName) return false;
+
+        const versionAtSave = dirtyVersionRef.current;
+        const existingId = currentReport?.id || localReportIdRef.current;
+
+        const savedMeta = existingId
+            ? updateReport({
+                  id: existingId,
+                  institutionId: activeInstitutionId,
+                  year: selectedYear,
+                  month: selectedMonth,
+                  entryPerson: recorderName,
+                  updatedAt: Date.now(),
+                  targetMonth,
+                  ...currentData,
+                  manuallyEditedFields: Array.from(manuallyEditedFieldsRef.current),
+              } as MonthlyReport)
+            : addReport({
+                  institutionId: activeInstitutionId,
+                  year: selectedYear,
+                  month: selectedMonth,
+                  entryPerson: recorderName,
+                  targetMonth,
+                  ...currentData,
+                  manuallyEditedFields: Array.from(manuallyEditedFieldsRef.current),
+              });
+
+        localReportIdRef.current = savedMeta.id;
+        const savedSig = `${savedMeta.id}_${savedMeta.updatedAt}`;
+        lastSelfSaveSigRef.current = savedSig;
+        loadedReportSigRef.current = savedSig;
+        loadedReportUpdatedAtRef.current = savedMeta.updatedAt;
+
+        if (dirtyVersionRef.current === versionAtSave) {
+            isDirtyRef.current = false;
+            isRestoredDraftRef.current = false;
+            lastEditTimestampRef.current = 0;
+            setIsDirty(false);
+            setDraftRestoredNotice(false);
+            setRemoteConflictReport(null);
+            if (draftStorageKey) clearLocalDraft(draftStorageKey);
+            setSaveStatus('saved');
+        }
+        return true;
+    }, [activeInstitutionId, currentReport?.id, selectedYear, selectedMonth, targetMonth, updateReport, addReport, draftStorageKey]);
+
+    const handleAcceptRemoteVersion = useCallback(() => {
+        const remote = remoteConflictReport || currentReport;
+        if (!remote) {
+            setRemoteConflictReport(null);
+            return;
+        }
+        if (draftStorageKey) clearLocalDraft(draftStorageKey);
+        const sig = `${remote.id}_${remote.updatedAt || 0}`;
+        loadedReportSigRef.current = sig;
+        loadedReportUpdatedAtRef.current = remote.updatedAt || 0;
+        localReportIdRef.current = remote.id;
+        isDirtyRef.current = false;
+        isRestoredDraftRef.current = false;
+        lastEditTimestampRef.current = 0;
+        setIsDirty(false);
+        setDraftRestoredNotice(false);
+        setRemoteConflictReport(null);
+        setFormData({
+            ...remote,
+            institution_name: activeInstitutionName,
+            target_month: remote.targetMonth || targetMonth,
+            recorder_name: remote.entryPerson,
+        });
+        setManuallyEditedFields(new Set((remote.manuallyEditedFields as string[]) || []));
+        setHasUserTypedNumber(Object.keys(remote).length > 10);
+        setSaveStatus('saved');
+    }, [remoteConflictReport, currentReport, draftStorageKey, activeInstitutionName, targetMonth]);
+
+    const handleKeepLocalVersion = useCallback(() => {
+        if (remoteConflictReport) {
+            loadedReportUpdatedAtRef.current = remoteConflictReport.updatedAt || loadedReportUpdatedAtRef.current;
+            loadedReportSigRef.current = `${remoteConflictReport.id}_${remoteConflictReport.updatedAt || 0}`;
+            localReportIdRef.current = remoteConflictReport.id;
+        }
+        setRemoteConflictReport(null);
+    }, [remoteConflictReport]);
+
+    const requestContextChange = useCallback((action: () => void) => {
+        if (!isDirtyRef.current) {
+            action();
+            return;
+        }
+        const recorderName = String(formDataRef.current.recorder_name || '').trim();
+        if (recorderName && !remoteConflictReport) {
+            // Flush-save automatically before switching so no data is ever lost
+            performSave();
+            action();
+            return;
+        }
+        // Save local draft and ask confirmation before leaving unsaved form
+        if (draftStorageKey) {
+            saveLocalDraft(draftStorageKey, formDataRef.current, manuallyEditedFieldsRef.current, lastEditTimestampRef.current || Date.now());
+        }
+        setConfirmationModal({
+            isOpen: true,
+            title: 'Unsaved Changes',
+            message: remoteConflictReport
+                ? 'A newer version was saved from another device and you still have local unsaved edits. Switch anyway? Your draft will remain locally.'
+                : 'You have unsaved entries and "Name of Recorder" is empty. Switch anyway? Your draft is kept locally on this device until you return.',
+            confirmLabel: 'Switch Anyway',
+            confirmVariant: 'warning',
+            onConfirm: () => {
+                setConfirmationModal({ isOpen: false, title: '', message: '', onConfirm: () => {} });
+                action();
+            }
+        });
+    }, [performSave, draftStorageKey, remoteConflictReport]);
+
     useEffect(() => {
-        if (justDeletedId) return;
+        if (justDeletedId || !isFormLoaded || !isDirty || remoteConflictReport) return;
         const timer = setTimeout(() => {
-            if (saveStatus === 'idle' && Object.keys(formData).length > 3 && activeInstitutionId && formData.recorder_name) {
+            if (saveStatus === 'idle' && Object.keys(formData).length > 3 && activeInstitutionId && String(formData.recorder_name || '').trim()) {
                 setSaveStatus('saving');
-                if (currentReport) {
-                    const reportToSave: MonthlyReport = { id: currentReport.id, institutionId: activeInstitutionId, year: selectedYear, month: selectedMonth, entryPerson: formData.recorder_name as string || '', updatedAt: Date.now(), targetMonth, ...formData, manuallyEditedFields: Array.from(manuallyEditedFields) };
-                    updateReport(reportToSave);
-                } else {
-                    const reportToSave: Omit<MonthlyReport, 'id' | 'updatedAt'> = { institutionId: activeInstitutionId, year: selectedYear, month: selectedMonth, entryPerson: formData.recorder_name as string || '', targetMonth, ...formData, manuallyEditedFields: Array.from(manuallyEditedFields) };
-                    addReport(reportToSave);
-                }
-                setSaveStatus('saved');
+                performSave();
             }
         }, 2000);
         return () => clearTimeout(timer);
-    }, [formData, saveStatus, currentReport, addReport, updateReport, activeInstitutionId, selectedYear, selectedMonth, targetMonth, justDeletedId, manuallyEditedFields]);
+    }, [formData, saveStatus, isFormLoaded, isDirty, remoteConflictReport, activeInstitutionId, justDeletedId, performSave]);
+
+    // When internet returns, automatically sync any dirty entries if recorder name is filled and there is no remote conflict
+    useEffect(() => {
+        const handleOnlineAutoSave = () => {
+            if (isDirtyRef.current && !remoteConflictReport && activeInstitutionId && String(formDataRef.current.recorder_name || '').trim()) {
+                setSaveStatus('saving');
+                performSave();
+            }
+        };
+        window.addEventListener('online', handleOnlineAutoSave);
+        return () => window.removeEventListener('online', handleOnlineAutoSave);
+    }, [activeInstitutionId, remoteConflictReport, performSave]);
 
     const handleInputKeyDown = useCallback((e: React.KeyboardEvent<HTMLElement>) => {
         if (e.key === 'Enter' && !e.shiftKey) {
@@ -1136,27 +1456,48 @@ export const MonthlyEntryForm: React.FC<MonthlyEntryFormProps> = ({ institutionI
     };
 
     const handleSubmitReport = () => {
-        if (!formData.recorder_name) { alert("⚠️ Warning: 'Name of Recorder' is required!"); return; }
-        if (!window.confirm('Are you sure you want to save/update this report?')) return;
+        if (!String(formData.recorder_name || '').trim()) {
+            setSubmitMessage('Error: "Name of Recorder" is required to save.');
+            setTimeout(() => setSubmitMessage(null), 4000);
+            return;
+        }
+        const confirmText = remoteConflictReport
+            ? '⚠️ تم حفظ نسخة أحدث لهذا التقرير من جهاز آخر. هل أنت متأكد من استبدالها ببيانات هذا الجهاز؟\nA newer version was saved from another device. Overwrite it with your current entries?'
+            : 'Are you sure you want to save/update this report?';
+        if (!window.confirm(confirmText)) return;
         setIsSubmitting(true);
         setSubmitMessage('Saving report...');
-        if (currentReport) {
-            const reportToSave: MonthlyReport = { id: currentReport.id, institutionId: activeInstitutionId!, year: selectedYear, month: selectedMonth, entryPerson: formData.recorder_name as string, updatedAt: Date.now(), targetMonth, ...formData, manuallyEditedFields: Array.from(manuallyEditedFields) };
-            updateReport(reportToSave);
-        } else {
-            const reportToSave: Omit<MonthlyReport, 'id' | 'updatedAt'> = { institutionId: activeInstitutionId!, year: selectedYear, month: selectedMonth, entryPerson: formData.recorder_name as string, targetMonth, ...formData, manuallyEditedFields: Array.from(manuallyEditedFields) };
-            addReport(reportToSave);
-        }
-        setTimeout(() => { setIsSubmitting(false); setSubmitMessage('Saved successfully!'); setTimeout(() => setSubmitMessage(null), 3000); }, 1000);
+        performSave();
+        setTimeout(() => {
+            setIsSubmitting(false);
+            const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+            setSubmitMessage(isOfflineNow ? 'Saved locally - will sync automatically when online!' : 'Saved successfully!');
+            setTimeout(() => setSubmitMessage(null), 3500);
+        }, 500);
     };
 
     const handleDeleteReport = () => {
         if (!currentReport) return;
         setConfirmationModal({
             isOpen: true, title: 'Confirm Deletion', message: 'Are you sure you want to delete this report? This action cannot be undone.',
+            confirmLabel: 'Confirm Delete',
+            confirmVariant: 'danger',
             onConfirm: () => {
-                const idToDelete = currentReport.id; setJustDeletedId(idToDelete); context.deleteReport(idToDelete);
-                setFormData({ institution_name: activeInstitution?.name || '', target_month: targetMonth, recorder_name: '', });
+                const idToDelete = currentReport.id;
+                setJustDeletedId(idToDelete);
+                context.deleteReport(idToDelete);
+                if (draftStorageKey) clearLocalDraft(draftStorageKey);
+                localReportIdRef.current = null;
+                loadedReportSigRef.current = 'empty';
+                loadedReportUpdatedAtRef.current = 0;
+                lastSelfSaveSigRef.current = null;
+                isDirtyRef.current = false;
+                isRestoredDraftRef.current = false;
+                lastEditTimestampRef.current = 0;
+                setIsDirty(false);
+                setDraftRestoredNotice(false);
+                setRemoteConflictReport(null);
+                setFormData({ institution_name: activeInstitutionName, target_month: targetMonth, recorder_name: '', });
                 setConfirmationModal({ isOpen: false, title: '', message: '', onConfirm: () => {} });
                 setSubmitMessage('Report deleted'); setTimeout(() => setSubmitMessage(null), 3000);
             }
@@ -1169,22 +1510,35 @@ export const MonthlyEntryForm: React.FC<MonthlyEntryFormProps> = ({ institutionI
         <div className="bg-white dark:bg-gray-800 shadow-md flex flex-col rounded-xl overflow-hidden">
             {confirmationModal.isOpen && (
                 <Modal title={confirmationModal.title} onClose={() => setConfirmationModal({ ...confirmationModal, isOpen: false })} hideDefaultCloseButton={true}>
-                    <p className="py-4 text-lg font-bold text-red-800 dark:text-red-400 text-center">{confirmationModal.message}</p>
+                    <p className={`py-4 text-lg font-bold text-center ${confirmationModal.confirmVariant === 'warning' ? 'text-amber-800 dark:text-amber-300' : 'text-red-800 dark:text-red-400'}`}>{confirmationModal.message}</p>
                     <div className="flex justify-center gap-3 pt-4 border-t dark:border-gray-700">
                         <button onClick={() => setConfirmationModal({ ...confirmationModal, isOpen: false })} className="px-6 py-2 bg-gray-200 text-gray-800 rounded-lg font-bold hover:bg-gray-300">Cancel</button>
-                        <button onClick={confirmationModal.onConfirm} className="px-6 py-2 bg-red-600 text-white rounded-lg font-bold hover:bg-red-700 shadow-md transition-all active:scale-95">Confirm Delete</button>
+                        <button onClick={confirmationModal.onConfirm} className={`px-6 py-2 text-white rounded-lg font-bold shadow-md transition-all active:scale-95 ${confirmationModal.confirmVariant === 'warning' ? 'bg-amber-600 hover:bg-amber-700' : 'bg-red-600 hover:bg-red-700'}`}>{confirmationModal.confirmLabel || 'Confirm Delete'}</button>
                     </div>
                 </Modal>
             )}
 
             <header className="bg-white dark:bg-gray-900 border-b p-4 dark:border-gray-700">
                 <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                         <h1 className="text-xl font-bold text-gray-800 dark:text-gray-100">Immunization Data Entry</h1>
-                        <span className="text-sm text-gray-500 italic ml-2">{saveStatus === 'saving' ? 'Saving...' : saveStatus === 'saved' ? 'Saved' : ''}</span>
+                        <span className="text-sm text-gray-500 italic ml-2">
+                            {saveStatus === 'saving'
+                                ? 'Saving...'
+                                : saveStatus === 'saved' && !isDirty
+                                ? 'Saved'
+                                : draftRestoredNotice
+                                ? 'Draft restored (unsaved)'
+                                : isDirty
+                                ? 'Draft saved locally'
+                                : ''}
+                        </span>
                     </div>
                     <div className="flex gap-2">
-                        <select value={selectedMonth} onChange={e => setSelectedMonth(Number(e.target.value))} className="input-style w-32 py-1 text-base font-bold">
+                        <select value={selectedMonth} onChange={e => {
+                            const newMonth = Number(e.target.value);
+                            requestContextChange(() => setSelectedMonth(newMonth));
+                        }} className="input-style w-32 py-1 text-base font-bold">
                             {MONTHS_AR.map((m, i) => {
                                 const isFutureMonth = selectedYear === now.getFullYear() && (i + 1) >= now.getMonth() + 1;
                                 if (isFutureMonth) return null;
@@ -1197,10 +1551,12 @@ export const MonthlyEntryForm: React.FC<MonthlyEntryFormProps> = ({ institutionI
                         </select>
                         <select value={selectedYear} onChange={e => {
                             const newYear = Number(e.target.value);
-                            setSelectedYear(newYear);
-                            if (newYear === now.getFullYear() && selectedMonth >= now.getMonth() + 1) {
-                                setSelectedMonth(now.getMonth() === 0 ? 12 : now.getMonth());
-                            }
+                            requestContextChange(() => {
+                                setSelectedYear(newYear);
+                                if (newYear === now.getFullYear() && selectedMonth >= now.getMonth() + 1) {
+                                    setSelectedMonth(now.getMonth() === 0 ? 12 : now.getMonth());
+                                }
+                            });
                         }} className="input-style w-24 py-1 text-base font-bold">
                             {[2023, 2024, 2025, 2026, 2027, 2028].map(y => {
                                 const isFutureYear = y > now.getFullYear() || (y === now.getFullYear() && now.getMonth() === 0);
@@ -1215,6 +1571,30 @@ export const MonthlyEntryForm: React.FC<MonthlyEntryFormProps> = ({ institutionI
                     </div>
                 </div>
             </header>
+
+            {remoteConflictReport && (
+                <div className="no-print bg-amber-50 dark:bg-amber-900/40 border-b-2 border-amber-400 px-4 py-3 flex flex-col sm:flex-row items-center justify-between gap-3">
+                    <div className="text-sm font-bold text-amber-900 dark:text-amber-200 text-right sm:text-left" dir="auto">
+                        تم حفظ نسخة أحدث لهذا التقرير من جهاز آخر ({remoteConflictReport.entryPerson || 'Recorder'}). تم إيقاف الحفظ التلقائي مؤقتاً لحماية البيانات.
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                        <button
+                            type="button"
+                            onClick={handleAcceptRemoteVersion}
+                            className="px-4 py-1.5 bg-green-700 hover:bg-green-800 text-white text-xs sm:text-sm font-bold rounded-lg shadow transition-colors"
+                        >
+                            تحميل النسخة الأحدث
+                        </button>
+                        <button
+                            type="button"
+                            onClick={handleKeepLocalVersion}
+                            className="px-4 py-1.5 bg-white dark:bg-gray-800 border border-amber-500 text-amber-900 dark:text-amber-200 hover:bg-amber-100 text-xs sm:text-sm font-bold rounded-lg transition-colors"
+                        >
+                            إبقاء بياناتي الحالية
+                        </button>
+                    </div>
+                </div>
+            )}
             
             <main className="flex-grow p-4 bg-gray-50 dark:bg-gray-800 overflow-x-auto">
                 <div className="flex justify-center mb-6">
@@ -1242,7 +1622,13 @@ export const MonthlyEntryForm: React.FC<MonthlyEntryFormProps> = ({ institutionI
                                                         <input type="text" placeholder="Search..." value={instSearchTerm} onChange={(e) => setInstSearchTerm(e.target.value)} className="p-2 border-b border-gray-200 dark:border-gray-700 outline-none w-full text-base dark:bg-gray-800 dark:text-gray-200" autoFocus />
                                                         <div className="overflow-y-auto flex-1">
                                                             {availableInstitutions.map(inst => (
-                                                                <div key={inst.id} className={`p-2 hover:bg-green-50 dark:hover:bg-green-800/50 cursor-pointer dark:text-gray-200 ${activeInstitutionId === inst.id ? 'bg-green-100 dark:bg-green-900/50 font-bold' : ''}`} onClick={() => { setActiveInstitutionId(inst.id); setIsDropdownOpen(false); setInstSearchTerm(''); }}>{inst.name}</div>
+                                                                <div key={inst.id} className={`p-2 hover:bg-green-50 dark:hover:bg-green-800/50 cursor-pointer dark:text-gray-200 ${activeInstitutionId === inst.id ? 'bg-green-100 dark:bg-green-900/50 font-bold' : ''}`} onClick={() => {
+                                                                    setIsDropdownOpen(false);
+                                                                    setInstSearchTerm('');
+                                                                    if (activeInstitutionId !== inst.id) {
+                                                                        requestContextChange(() => setActiveInstitutionId(inst.id));
+                                                                    }
+                                                                }}>{inst.name}</div>
                                                             ))}
                                                             {availableInstitutions.length === 0 && ( <div className="p-2 text-gray-500 dark:text-gray-400 text-center text-sm">No results found</div> )}
                                                         </div>
@@ -1343,7 +1729,7 @@ export const MonthlyEntryForm: React.FC<MonthlyEntryFormProps> = ({ institutionI
                                     </table>
                                     <table className="w-full border-collapse border border-black dark:border-gray-600 bg-amber-50 dark:bg-amber-900/20">
                                         <thead><tr><th className="border border-black dark:border-gray-600 p-1 font-bold text-black dark:text-gray-200 bg-amber-200 dark:bg-amber-800/50 text-base">General Notes</th></tr></thead>
-                                        <tbody><tr><TdCell><SimpleRichTextEditor value={formData.general_notes as string || ''} onChange={(val) => setFormData(prev => ({ ...prev, general_notes: val }))} onKeyDown={handleInputKeyDown} data-local-row={300} data-local-col={0} /></TdCell></tr></tbody>
+                                        <tbody><tr><TdCell><SimpleRichTextEditor value={formData.general_notes as string || ''} onChange={(val) => { setFormData(prev => ({ ...prev, general_notes: val })); markFormDirty(); }} onKeyDown={handleInputKeyDown} data-local-row={300} data-local-col={0} /></TdCell></tr></tbody>
                                     </table>
                                 </div>
                             </div>

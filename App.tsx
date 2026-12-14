@@ -46,8 +46,8 @@ function deduplicateById<T extends { id: number | string; updatedAt?: number }>(
 interface AppContextType {
   users: User[];
   reports: MonthlyReport[];
-  addReport: (report: Omit<MonthlyReport, 'id' | 'updatedAt'>) => void;
-  updateReport: (report: MonthlyReport) => void;
+  addReport: (report: Omit<MonthlyReport, 'id' | 'updatedAt'>) => { id: number; updatedAt: number };
+  updateReport: (report: MonthlyReport) => { id: number; updatedAt: number };
   deleteReport: (reportId: number) => void;
   deleteAllReports: () => Promise<void>;
   deleteAllData: () => Promise<void>;
@@ -91,6 +91,7 @@ interface AppContextType {
   immunizationPassword: string;
   setImmunizationPassword: (p: string) => void;
 
+  hasUnsavedChanges: boolean;
   setHasUnsavedChanges: (hasChanges: boolean) => void;
 }
 
@@ -99,6 +100,84 @@ export const AppContext = createContext<AppContextType | null>(null);
 const THEME_KEY = 'halaqaTheme_v2';
 const LOCAL_STORAGE_DATA_KEY = 'halaqaAppData_local_cache_v4';
 const BUILD_ID_KEY = 'app_deployment_build_id';
+const PENDING_WRITES_KEY = 'epi_pending_firebase_writes_v1';
+
+interface PendingWriteEntry {
+  path: string;
+  value: any;
+  timestamp: number;
+}
+
+const readPendingWrites = (): PendingWriteEntry[] => {
+  try {
+    const raw = localStorage.getItem(PENDING_WRITES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
+
+const writePendingWrites = (entries: PendingWriteEntry[]) => {
+  try {
+    if (entries.length === 0) {
+      localStorage.removeItem(PENDING_WRITES_KEY);
+    } else {
+      localStorage.setItem(PENDING_WRITES_KEY, JSON.stringify(entries));
+    }
+  } catch (e) {
+    console.warn('Unable to persist pending writes queue:', e);
+  }
+};
+
+const upsertPendingWrite = (path: string, value: any, timestamp: number) => {
+  const current = readPendingWrites().filter(w => w.path !== path);
+  current.push({ path, value, timestamp });
+  writePendingWrites(current);
+};
+
+const removePendingWriteIfMatches = (path: string, timestamp: number) => {
+  const current = readPendingWrites();
+  const next = current.filter(w => !(w.path === path && w.timestamp === timestamp));
+  if (next.length !== current.length) {
+    writePendingWrites(next);
+  }
+};
+
+const applyPendingWritesToCollection = <T extends { id: number; updatedAt?: number }>(
+  remoteItems: T[],
+  collectionName: 'reports' | 'users'
+): T[] => {
+  const pending = readPendingWrites().filter(w => w.path.startsWith(`data/${collectionName}/`));
+  if (pending.length === 0) return remoteItems;
+
+  const map = new Map<number, T>();
+  remoteItems.forEach(item => map.set(Number(item.id), item));
+
+  pending.forEach(({ path, value, timestamp }) => {
+    const parts = path.split('/');
+    if (parts.length !== 3) return;
+    const itemId = Number(parts[2]);
+    if (isNaN(itemId)) return;
+
+    const remoteExisting = map.get(itemId);
+    const remoteUpdatedAt = remoteExisting?.updatedAt || 0;
+
+    if (value === null) {
+      if (timestamp >= remoteUpdatedAt) {
+        map.delete(itemId);
+      }
+    } else {
+      const localUpdatedAt = value.updatedAt || timestamp;
+      if (localUpdatedAt >= remoteUpdatedAt) {
+        map.set(itemId, { ...value, id: itemId });
+      }
+    }
+  });
+
+  return Array.from(map.values());
+};
 
 const App: React.FC = () => {
   const isDistributedEnv = (window as any).__IS_DISTRIBUTED__ === true;
@@ -171,6 +250,8 @@ const App: React.FC = () => {
   const [showChangePasswordModal, setShowChangePasswordModal] = useState(false);
   const [showDbHelpModal, setShowDbHelpModal] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
+  const [hasCompletedInitialSync, setHasCompletedInitialSync] = useState(false);
+  const [reconnectAttempt, setReconnectAttempt] = useState(0);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [dataLoadError, setDataLoadError] = useState<string | null>(null);
   
@@ -321,40 +402,120 @@ const App: React.FC = () => {
     }
   }, [data, appName, customLogo, supervisorPassword, immunizationPassword, firebaseConfigState, isDistributable, isPublishedConnected, isLoading]);
 
+  const flushPendingWrites = useCallback(async (dbInstance?: any) => {
+    const db = dbInstance || getDb();
+    if (!db || (typeof navigator !== 'undefined' && navigator.onLine === false)) return;
+
+    const pending = readPendingWrites();
+    if (pending.length === 0) return;
+
+    for (const entry of pending) {
+      try {
+        // Guard against stale offline write overwriting a strictly newer report saved from another device
+        if (entry.path.startsWith('data/reports/') && entry.value !== null && typeof entry.value === 'object') {
+          const remoteSnap = await db.ref(entry.path).once('value');
+          const remoteVal = remoteSnap.val();
+          const remoteUpdatedAt = Number(remoteVal?.updatedAt || 0);
+          const localUpdatedAt = Number(entry.value.updatedAt || entry.timestamp || 0);
+          if (remoteUpdatedAt > localUpdatedAt) {
+            // Remote device saved a strictly newer version; drop stale offline write
+            removePendingWriteIfMatches(entry.path, entry.timestamp);
+            continue;
+          }
+        }
+        await db.ref(entry.path).set(entry.value);
+        removePendingWriteIfMatches(entry.path, entry.timestamp);
+      } catch (e: any) {
+        if (e?.code === 'PERMISSION_DENIED' || e?.code === 'permission_denied') {
+          setFirebaseConnectionStatus('restricted');
+          break;
+        }
+        // Network still unstable; keep remaining entries in localStorage for next retry
+        break;
+      }
+    }
+  }, []);
+
   useEffect(() => {
     if (!firebaseConfigState) {
         setFirebaseConnectionStatus('disconnected');
+        setHasCompletedInitialSync(true);
         return;
     }
 
-    setFirebaseConnectionStatus('connecting');
+    let isActive = true;
+    let dataRef: any = null;
+    let configRef: any = null;
+    let connectedRef: any = null;
+    let dataHandler: any = null;
+    let configHandler: any = null;
+    let connectedHandler: any = null;
+
+    if (!hasCompletedInitialSync) {
+        setFirebaseConnectionStatus('connecting');
+    }
+
+    // Fallback timeout so slow/offline networks never trap the user on the loading screen
+    const fallbackTimer = setTimeout(() => {
+        if (isActive) {
+            setHasCompletedInitialSync(true);
+        }
+    }, 4500);
+
     initializeFirebase(firebaseConfigState).then(firebaseInstance => {
+        if (!isActive) return;
         const db = firebaseInstance.db;
+
+        // Monitor Firebase RTDB connection state & auto-flush queued offline writes on reconnect
+        connectedRef = db.ref('.info/connected');
+        connectedHandler = (snap: any) => {
+            if (!isActive) return;
+            if (snap.val() === true) {
+                setFirebaseConnectionStatus('connected');
+                flushPendingWrites(db);
+            }
+        };
+        connectedRef.on('value', connectedHandler);
         
-        db.ref('data').on('value', (snapshot: any) => {
+        dataRef = db.ref('data');
+        dataHandler = (snapshot: any) => {
+          if (!isActive) return;
           const val = snapshot.val();
           if (val) {
             setData(prev => {
                 const remoteUsers = val.users ? Object.values(val.users).map((u:any) => ({...u, id: Number(u.id)})) : [];
-                const mergedUsers = remoteUsers.length > 0 ? deduplicateById(remoteUsers) : prev.users;
+                const baseUsers = remoteUsers.length > 0 ? deduplicateById(remoteUsers) : prev.users;
+                const mergedUsers = applyPendingWritesToCollection(baseUsers, 'users');
+
+                const remoteReports = val.reports
+                    ? deduplicateById(Object.values(val.reports).map((r:any) => ({...r, id: Number(r.id), institutionId: Number(r.institutionId)})))
+                    : [];
+                const mergedReports = applyPendingWritesToCollection(remoteReports, 'reports');
                 
                 return {
                   ...prev,
                   users: mergedUsers,
-                  reports: val.reports ? deduplicateById(Object.values(val.reports).map((r:any) => ({...r, id: Number(r.id), institutionId: Number(r.institutionId)}))) : [],
+                  reports: mergedReports,
                 };
             });
           }
           setFirebaseConnectionStatus('connected');
-        }, (error: any) => {
+          setHasCompletedInitialSync(true);
+          flushPendingWrites(db);
+        };
+        dataRef.on('value', dataHandler, (error: any) => {
+            if (!isActive) return;
             if (error.code === 'PERMISSION_DENIED' || error.code === 'permission_denied') {
                 setFirebaseConnectionStatus('restricted');
             } else {
                 setFirebaseConnectionStatus('error');
             }
+            setHasCompletedInitialSync(true);
         });
 
-        db.ref('config').on('value', (snapshot: any) => {
+        configRef = db.ref('config');
+        configHandler = (snapshot: any) => {
+          if (!isActive) return;
           const val = snapshot.val();
           if (val) {
             if(val.appName) setAppNameState(val.appName);
@@ -362,18 +523,48 @@ const App: React.FC = () => {
             if(val.supervisorPassword) setSupervisorPasswordState(val.supervisorPassword);
             if(val.immunizationPassword) setImmunizationPasswordState(val.immunizationPassword);
           }
-        }, (error: any) => {});
+        };
+        configRef.on('value', configHandler, (error: any) => {});
         
       }).catch((err) => {
+          if (!isActive) return;
           console.error("Firebase connection error:", err);
           setFirebaseConnectionStatus('error');
+          setHasCompletedInitialSync(true);
       });
-  }, [firebaseConfigState]);
+
+      return () => {
+          isActive = false;
+          clearTimeout(fallbackTimer);
+          if (connectedRef && connectedHandler) connectedRef.off('value', connectedHandler);
+          if (dataRef && dataHandler) dataRef.off('value', dataHandler);
+          if (configRef && configHandler) configRef.off('value', configHandler);
+      };
+  }, [firebaseConfigState, reconnectAttempt, flushPendingWrites]);
+
+  // Automatically reconnect and flush queued saves when internet returns
+  useEffect(() => {
+    const handleOnline = () => {
+      const db = getDb();
+      if (db) {
+        flushPendingWrites(db);
+      } else if (firebaseConfigState) {
+        setReconnectAttempt(prev => prev + 1);
+      }
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [firebaseConfigState, flushPendingWrites]);
 
   const writeData = (path: string, value: any) => {
+    const writeTimestamp = Date.now();
+    upsertPendingWrite(path, value, writeTimestamp);
+
     const db = getDb();
-    if (db) {
-        db.ref(path).set(value).catch((e:any) => {
+    if (db && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        db.ref(path).set(value).then(() => {
+            removePendingWriteIfMatches(path, writeTimestamp);
+        }).catch((e:any) => {
             if (e.code === 'PERMISSION_DENIED' || e.code === 'permission_denied') {
                 setFirebaseConnectionStatus('restricted');
             }
@@ -414,10 +605,17 @@ const App: React.FC = () => {
 
   const addReport = (rep: any) => {
       const newId = Date.now() + Math.floor(Math.random() * 1000);
-      writeData(`data/reports/${newId}`, { ...rep, id: newId, updatedAt: Date.now() });
+      const updatedAt = Date.now();
+      writeData(`data/reports/${newId}`, { ...rep, id: newId, updatedAt });
+      return { id: newId, updatedAt };
   };
   
-  const updateReport = (rep: any) => writeData(`data/reports/${Number(rep.id)}`, { ...rep, id: Number(rep.id), updatedAt: Date.now() });
+  const updateReport = (rep: any) => {
+      const id = Number(rep.id);
+      const updatedAt = rep.updatedAt || Date.now();
+      writeData(`data/reports/${id}`, { ...rep, id, updatedAt });
+      return { id, updatedAt };
+  };
   const deleteReport = (id: number) => writeData(`data/reports/${Number(id)}`, null);
   
   const addInstitution = (n: string, state?: string, population?: { [year: number]: number }) => {
@@ -464,7 +662,7 @@ const App: React.FC = () => {
   const isMandatoryPasswordChange = currentUser?.role === UserRole.INSTITUTION && currentUser?.pin === '123';
   const shouldShowWizard = isDistributable && !firebaseConfigState && !isPublishedConnected;
 
-  const isTrulyLoading = isLoading || (firebaseConfigState && firebaseConnectionStatus === 'connecting');
+  const isTrulyLoading = isLoading || (!hasCompletedInitialSync && !!firebaseConfigState && firebaseConnectionStatus === 'connecting');
 
   if (isTrulyLoading) {
       return (
@@ -537,6 +735,7 @@ const App: React.FC = () => {
       setMaghribPassword: () => {},
       immunizationPassword,
       setImmunizationPassword: (p) => { setImmunizationPasswordState(p); writeData('config/immunizationPassword', p); },
+      hasUnsavedChanges,
       setHasUnsavedChanges
     }}>
       <FaviconManager />

@@ -1,0 +1,22 @@
+--- index.html
++++ index.html
+@@ -19,6 +19,10 @@
+         transition: background-color 0.3s ease, color 0.3s ease;
+       }
+       
++      * {
++         font-variant-numeric: tabular-nums;
++      }
++      
+       label { display: block; font-size: 0.95rem; font-weight: 800; color: #111827; margin-bottom: 0.5rem; }
+       html.dark label { color: #F9FAFB; }
+       
+@@ -32,6 +36,8 @@
+          color: #111827;
+          outline: none;
+         transition: all 0.2s;
++        /* Force English numbers */
++        font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif !important;
+       }
+       .input-style:focus { border-color: #047857; ring: 3px; ring-color: rgba(4, 120, 87, 0.2); }
+       html.dark .input-style { 
